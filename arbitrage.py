@@ -15,6 +15,13 @@ How it works, step by step
    standard deviation to get a z-score (how many "normal wiggles" from fair).
 3. Enter when |z| crosses `entry_z`, exit when it falls back inside `exit_z`,
    and bail out if it blows past `stop_z` (the relationship may have broken).
+4. Cointegration filter: before opening a trade, run an Engle-Granger test on the
+   last `coint_window` days. Two stocks can be correlated without their gap ever
+   reverting, and that is the case where this strategy loses money. The filter
+   only allows entries while the test says the spread has been mean-reverting
+   (p-value at or below `max_coint_pvalue`; 0.05 is the textbook
+   cut-off but is strict, so 0.10 is the default - set 1.0 to switch the filter off). Trades already open are still
+   managed by the normal exit and stop rules.
 
 The strategy contract (what testing.py relies on)
 -------------------------------------------------
@@ -28,10 +35,27 @@ Any strategy only needs to provide:
 The strategy returns what it WANTS to hold (weights as a fraction of capital,
 negative = short), never orders. Sizing, costs and execution live elsewhere,
 which is what lets you drop new strategies into the same test harness.
+
+Requires: numpy, pandas, statsmodels.
 """
 
 import numpy as np
 import pandas as pd
+from statsmodels.tsa.stattools import coint
+
+
+def cointegration_pvalue(prices: pd.DataFrame) -> float:
+    """
+    Engle-Granger cointegration test on the log prices of a two-column DataFrame.
+    Returns a p-value: small (e.g. below 0.05) is evidence the pair's spread
+    mean-reverts; large means it may simply wander. Returns 1.0 if the test fails.
+    """
+    logs = np.log(prices.to_numpy(dtype=float))
+    try:
+        _, p_value, _ = coint(logs[:, 0], logs[:, 1])
+    except Exception:  # degenerate data (flat prices, too few rows, ...)
+        return 1.0
+    return float(p_value)
 
 
 class PairsStrategy:
@@ -46,6 +70,8 @@ class PairsStrategy:
         exit_z: float = 0.5,
         stop_z: float = 4.0,
         gross_exposure: float = 1.0,
+        max_coint_pvalue: float = 0.10,
+        coint_window: int = 250,
     ):
         # The thresholds must be ordered sensibly or the state machine misbehaves.
         if not (0 <= exit_z < entry_z < stop_z):
@@ -55,11 +81,20 @@ class PairsStrategy:
 
         self.symbols = [symbol_a, symbol_b]
         self.lookback = lookback
-        self.warmup = lookback
         self.entry_z = entry_z
         self.exit_z = exit_z
         self.stop_z = stop_z
         self.gross_exposure = gross_exposure  # total |long| + |short| as a share of capital
+
+        # A max p-value of 1.0 or more switches the cointegration filter off.
+        self.use_coint_filter = max_coint_pvalue < 1.0
+        self.max_coint_pvalue = max_coint_pvalue
+        self.coint_window = coint_window
+        if self.use_coint_filter and coint_window < 100:
+            raise ValueError("coint_window below 100 rows makes the test unreliable")
+
+        # Rows of history needed before the strategy can do anything useful.
+        self.warmup = max(lookback, coint_window) if self.use_coint_filter else lookback
 
         # +1 = long the spread (long A, short B), -1 = short the spread, 0 = flat.
         self.position = 0
@@ -99,7 +134,7 @@ class PairsStrategy:
             return flat
         z = residual[-1] / spread_std
 
-        self._update_position(z)
+        self._update_position(z, history)
         if self.position == 0:
             return flat
 
@@ -111,15 +146,31 @@ class PairsStrategy:
             {a: self.position * scale, b: -self.position * beta * scale}
         )
 
-    def _update_position(self, z: float) -> None:
+    def _pair_is_cointegrated(self, history: pd.DataFrame) -> bool:
+        """True if the cointegration filter is off or the recent test passes."""
+        if not self.use_coint_filter:
+            return True
+        window = history[self.symbols].tail(self.coint_window)
+        if len(window) < self.coint_window or window.isna().to_numpy().any():
+            return False  # not enough clean data to vouch for the pair
+        return cointegration_pvalue(pd.DataFrame(window)) <= self.max_coint_pvalue
+
+    def _update_position(self, z: float, history: pd.DataFrame) -> None:
         """Entry / exit / stop-loss state machine driven by the z-score."""
         if self.position == 0:
             # Only enter inside the band [entry_z, stop_z). Beyond stop_z we stay out,
             # otherwise a stop-out would immediately re-enter the same trade.
             if -self.stop_z < z <= -self.entry_z:
-                self.position = +1  # A is cheap versus B: buy the spread
+                wanted = +1  # A is cheap versus B: buy the spread
             elif self.entry_z <= z < self.stop_z:
-                self.position = -1  # A is rich versus B: sell the spread
+                wanted = -1  # A is rich versus B: sell the spread
+            else:
+                return
+
+            # The cointegration test is comparatively slow, so only run it on the
+            # days a trade is actually on the table.
+            if self._pair_is_cointegrated(history):
+                self.position = wanted
             return
 
         # `signed_z` is -entry_z-ish at entry and rises towards 0 as the spread
