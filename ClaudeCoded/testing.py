@@ -38,9 +38,9 @@ from typing import Callable, Optional, TypeVar, cast
 import numpy as np
 import pandas as pd
 
-import nature_data
-from arbitrage import PairsStrategy, cointegration_pvalue
-from nature import NatureStrategy, Signal
+import ClaudeCoded.nature_data as nature_data
+from ClaudeCoded.arbitrage import PairsStrategy, cointegration_pvalue
+from ClaudeCoded.nature import NatureStrategy, Signal
 
 TRADING_DAYS = 252  # trading days per year, used for annualising
 T = TypeVar("T")  # return type of ask(), matches whatever `cast` produces
